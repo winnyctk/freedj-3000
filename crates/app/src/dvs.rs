@@ -292,9 +292,27 @@ fn input_pair() -> usize {
 }
 
 impl DvsInput {
-    /// Open the input (OPENDECK_DVS_DEVICE: part of its name; else the
-    /// default) and decode it into `shared`.
+    /// Open one DVS input pair (OPENDECK_DVS_INPUTS, default inputs 1/2).
     pub fn open(shared: Arc<DvsShared>) -> anyhow::Result<DvsInput> {
+        Self::open_channels(vec![(shared, input_pair())])
+    }
+
+    /// Open one input stream and decode two independent Serato records from
+    /// stereo pairs 1/2 and 3/4. Both decoders run in the same CPAL callback,
+    /// avoiding two competing streams on interfaces whose input device is
+    /// exclusive. Each deck has its own Vinyl decoder and DvsShared state.
+    ///
+    /// The interface must expose at least four input channels in its default
+    /// input configuration. This method deliberately does not create an audio
+    /// mixer; it only splits the incoming capture buffer into two DVS feeds.
+    pub fn open_dual(
+        deck_a: Arc<DvsShared>,
+        deck_b: Arc<DvsShared>,
+    ) -> anyhow::Result<DvsInput> {
+        Self::open_channels(vec![(deck_a, 0), (deck_b, 2)])
+    }
+
+    fn open_channels(targets: Vec<(Arc<DvsShared>, usize)>) -> anyhow::Result<DvsInput> {
         use anyhow::Context;
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
@@ -307,22 +325,36 @@ impl DvsInput {
         let cfg = device.default_input_config().context("input config")?;
         let ch = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;
-        let left = input_pair().min(ch.saturating_sub(2));
+
+        for (_, left) in &targets {
+            anyhow::ensure!(left.saturating_add(2) <= ch,
+                "DVS input pair {}/{} is unavailable: device exposes {ch} input channel(s)",
+                left + 1, left + 2);
+        }
+
         let fmt = match std::env::var("OPENDECK_DVS_FORMAT").as_deref() {
             Ok("cd") | Ok("CD") => opendeck_timecode::Format::SeratoCd,
             _ => opendeck_timecode::Format::SeratoVinyl,
         };
-        let mut vinyl = opendeck_timecode::Vinyl::new(rate, fmt);
-        log::info!("dvs: input {name:?}, {ch} ch at {rate} Hz, record on inputs {}/{}, {}", left + 1, left + 2, fmt.label());
+        let mut decoders: Vec<_> = targets.into_iter().map(|(shared, left)| {
+            (opendeck_timecode::Vinyl::new(rate, fmt), shared, left)
+        }).collect();
+        log::info!(
+            "dvs: input {name:?}, {ch} ch at {rate} Hz, {} independent {} decoder(s)",
+            decoders.len(), fmt.label()
+        );
+
         let err = |e| log::warn!("dvs: input stream: {e}");
-        let sh = Arc::clone(&shared);
         let mut feed = move |data: &[f32]| {
-            vinyl.set_absolute(sh.mode() == DvsMode::Abs);
-            vinyl.push_f32(data, ch, left);
-            sh.store(&vinyl.state());
             let frames = data.len() / ch.max(1);
-            sh.in_us.store((frames as u64 * 1_000_000 / rate as u64) as u32, Ordering::Relaxed);
-            sh.in_seq.fetch_add(1, Ordering::Relaxed);
+            let in_us = (frames as u64 * 1_000_000 / rate as u64) as u32;
+            for (vinyl, shared, left) in decoders.iter_mut() {
+                vinyl.set_absolute(shared.mode() == DvsMode::Abs);
+                vinyl.push_f32(data, ch, *left);
+                shared.store(&vinyl.state());
+                shared.in_us.store(in_us, Ordering::Relaxed);
+                shared.in_seq.fetch_add(1, Ordering::Relaxed);
+            }
         };
         let config: cpal::StreamConfig = cfg.clone().into();
         let stream = match cfg.sample_format() {
