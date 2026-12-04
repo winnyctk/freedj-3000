@@ -292,9 +292,27 @@ fn input_pair() -> usize {
 }
 
 impl DvsInput {
-    /// Open the input (OPENDECK_DVS_DEVICE: part of its name; else the
-    /// default) and decode it into `shared`.
+    /// Open one DVS input pair (OPENDECK_DVS_INPUTS, default inputs 1/2).
     pub fn open(shared: Arc<DvsShared>) -> anyhow::Result<DvsInput> {
+        Self::open_channels(vec![(shared, input_pair())])
+    }
+
+    /// Open one input stream and decode two independent Serato records from
+    /// stereo pairs 1/2 and 3/4. Both decoders run in the same CPAL callback,
+    /// avoiding two competing streams on interfaces whose input device is
+    /// exclusive. Each deck has its own Vinyl decoder and DvsShared state.
+    ///
+    /// The interface must expose at least four input channels in its default
+    /// input configuration. This method deliberately does not create an audio
+    /// mixer; it only splits the incoming capture buffer into two DVS feeds.
+    pub fn open_dual(
+        deck_a: Arc<DvsShared>,
+        deck_b: Arc<DvsShared>,
+    ) -> anyhow::Result<DvsInput> {
+        Self::open_channels(vec![(deck_a, 0), (deck_b, 2)])
+    }
+
+    fn open_channels(targets: Vec<(Arc<DvsShared>, usize)>) -> anyhow::Result<DvsInput> {
         use anyhow::Context;
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
@@ -307,22 +325,36 @@ impl DvsInput {
         let cfg = device.default_input_config().context("input config")?;
         let ch = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;
-        let left = input_pair().min(ch.saturating_sub(2));
+
+        for (_, left) in &targets {
+            anyhow::ensure!(left.saturating_add(2) <= ch,
+                "DVS input pair {}/{} is unavailable: device exposes {ch} input channel(s)",
+                left + 1, left + 2);
+        }
+
         let fmt = match std::env::var("OPENDECK_DVS_FORMAT").as_deref() {
             Ok("cd") | Ok("CD") => opendeck_timecode::Format::SeratoCd,
             _ => opendeck_timecode::Format::SeratoVinyl,
         };
-        let mut vinyl = opendeck_timecode::Vinyl::new(rate, fmt);
-        log::info!("dvs: input {name:?}, {ch} ch at {rate} Hz, record on inputs {}/{}, {}", left + 1, left + 2, fmt.label());
+        let mut decoders: Vec<_> = targets.into_iter().map(|(shared, left)| {
+            (opendeck_timecode::Vinyl::new(rate, fmt), shared, left)
+        }).collect();
+        log::info!(
+            "dvs: input {name:?}, {ch} ch at {rate} Hz, {} independent {} decoder(s)",
+            decoders.len(), fmt.label()
+        );
+
         let err = |e| log::warn!("dvs: input stream: {e}");
-        let sh = Arc::clone(&shared);
         let mut feed = move |data: &[f32]| {
-            vinyl.set_absolute(sh.mode() == DvsMode::Abs);
-            vinyl.push_f32(data, ch, left);
-            sh.store(&vinyl.state());
             let frames = data.len() / ch.max(1);
-            sh.in_us.store((frames as u64 * 1_000_000 / rate as u64) as u32, Ordering::Relaxed);
-            sh.in_seq.fetch_add(1, Ordering::Relaxed);
+            let in_us = (frames as u64 * 1_000_000 / rate as u64) as u32;
+            for (vinyl, shared, left) in decoders.iter_mut() {
+                vinyl.set_absolute(shared.mode() == DvsMode::Abs);
+                vinyl.push_f32(data, ch, *left);
+                shared.store(&vinyl.state());
+                shared.in_us.store(in_us, Ordering::Relaxed);
+                shared.in_seq.fetch_add(1, Ordering::Relaxed);
+            }
         };
         let config: cpal::StreamConfig = cfg.clone().into();
         let stream = match cfg.sample_format() {
@@ -560,5 +592,126 @@ mod tests {
         let _tt = Turntable::play(Arc::clone(&d.dvs), 0.0, |t| Some((1.5 + 1.2 * (t * 40.0).sin(), f64::NAN)));
         wait(1.0);
         assert!(!d.dvs.driving());
+    }
+}
+
+
+/// Identifies one of the two physical decks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeckId {
+    A,
+    B,
+}
+
+/// Coordinates two independent playback engines and their Serato DVS feeds.
+///
+/// Each AudioHandle owns its own processor, playhead, transport atomics and
+/// DvsShared state. The DVS capture stream is shared only at the device level:
+/// open_dual splits input channels 1/2 and 3/4 into independent Vinyl decoders.
+///
+/// This is the engine layer; UI composition and a single shared output-device
+/// mixer are intentionally separate follow-up work.
+pub struct DualDeckAudio {
+    pub deck_a: crate::audio::AudioHandle,
+    pub deck_b: crate::audio::AudioHandle,
+    dvs_input: Option<DvsInput>,
+}
+
+impl DualDeckAudio {
+    /// Open two empty deck engines. Each engine starts paused and owns its
+    /// independent processor/output callback.
+    pub fn open_empty() -> anyhow::Result<Self> {
+        let a = crate::audio::AudioHandle::open_empty()?;
+        let b = crate::audio::AudioHandle::open_empty()?;
+        Self::new(a, b)
+    }
+
+    /// Build a dual-deck engine from already-open handles. The decks must use
+    /// the same sample format so a shared UI clock and DVS capture rate are
+    /// well-defined.
+    pub fn new(
+        deck_a: crate::audio::AudioHandle,
+        deck_b: crate::audio::AudioHandle,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            deck_a.sample_rate == deck_b.sample_rate
+                && deck_a.channels == deck_b.channels,
+            "dual decks must use the same sample rate and channel count (A: {} Hz/{} ch, B: {} Hz/{} ch)",
+            deck_a.sample_rate, deck_a.channels, deck_b.sample_rate, deck_b.channels
+        );
+        Ok(Self { deck_a, deck_b, dvs_input: None })
+    }
+
+    /// Attach one multichannel capture stream to both decks. Inputs 1/2 drive
+    /// Deck A; inputs 3/4 drive Deck B. Calling this twice is an error.
+    pub fn attach_dvs(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.dvs_input.is_none(), "dual DVS input is already attached");
+        let input = DvsInput::open_dual(
+            Arc::clone(&self.deck_a.dvs),
+            Arc::clone(&self.deck_b.dvs),
+        )?;
+        self.dvs_input = Some(input);
+        Ok(())
+    }
+
+    /// Detach the shared capture stream and return both decks to ordinary
+    /// transport control without changing their loaded tracks or playheads.
+    pub fn detach_dvs(&mut self) {
+        self.dvs_input.take();
+        for deck in [&self.deck_a, &self.deck_b] {
+            deck.dvs.set_mode(DvsMode::Off);
+            deck.dvs.clear();
+        }
+    }
+
+    pub fn deck(&self, id: DeckId) -> &crate::audio::AudioHandle {
+        match id { DeckId::A => &self.deck_a, DeckId::B => &self.deck_b }
+    }
+
+    pub fn deck_mut(&mut self, id: DeckId) -> &mut crate::audio::AudioHandle {
+        match id { DeckId::A => &mut self.deck_a, DeckId::B => &mut self.deck_b }
+    }
+
+    /// Whether the common four-channel DVS capture stream is active.
+    pub fn dvs_attached(&self) -> bool { self.dvs_input.is_some() }
+}
+
+#[cfg(test)]
+mod dual_deck_tests {
+    use super::*;
+    use crate::audio::AudioHandle;
+
+    fn test_deck() -> AudioHandle {
+        AudioHandle::open_test(vec![0.1; 48_000 * 2 * 4], 48_000).unwrap()
+    }
+
+    #[test]
+    fn deck_transport_and_timecode_state_are_independent() {
+        let mut decks = DualDeckAudio::new(test_deck(), test_deck()).unwrap();
+
+        decks.deck_a.seek(48_000 * 2);
+        decks.deck_b.seek(48_000 * 6);
+        decks.deck_a.set_playing(true);
+        decks.deck_b.set_playing(false);
+        decks.deck_a.speed_store(1.05);
+        decks.deck_b.speed_store(0.95);
+        decks.deck_a.dvs.set_mode(DvsMode::Abs);
+        decks.deck_b.dvs.set_mode(DvsMode::Rel);
+
+        assert!(decks.deck_a.playing.load(Ordering::Relaxed));
+        assert!(!decks.deck_b.playing.load(Ordering::Relaxed));
+        assert_eq!(decks.deck_a.position.load(Ordering::Relaxed), 96_000);
+        assert_eq!(decks.deck_b.position.load(Ordering::Relaxed), 288_000);
+        assert!((decks.deck_a.speed_load() - 1.05).abs() < 0.001);
+        assert!((decks.deck_b.speed_load() - 0.95).abs() < 0.001);
+        assert_eq!(decks.deck_a.dvs.mode(), DvsMode::Abs);
+        assert_eq!(decks.deck_b.dvs.mode(), DvsMode::Rel);
+    }
+
+    #[test]
+    fn deck_lookup_selects_the_requested_engine() {
+        let decks = DualDeckAudio::new(test_deck(), test_deck()).unwrap();
+        assert_eq!(decks.deck(DeckId::A).sample_rate, 48_000);
+        assert_eq!(decks.deck(DeckId::B).sample_rate, 48_000);
     }
 }
